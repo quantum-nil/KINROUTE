@@ -45,7 +45,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "Checkout attempt ${attempt} for ${GITHUB_REPOSITORY}@${GITHUB_SHA}..."
+            rm -rf ./* .git .github .env.example .gitignore 2>/dev/null || true
+            if git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" .; then
+              git checkout --detach "${GITHUB_SHA}" || git fetch --depth 1 origin "${GITHUB_SHA}" && git checkout --detach "${GITHUB_SHA}"
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

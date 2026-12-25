@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: kinroute-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kinroute
+      POSTGRES_PASSWORD: kinroute_dev_password
+      POSTGRES_DB: kinroute
+    ports:
+      - "5432:5432"
+    volumes:
+      - kinroute_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kinroute -d kinroute"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: kinroute-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - kinroute_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  kinroute_pgdata:
+  kinroute_redisdata:

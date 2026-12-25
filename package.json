@@ -1,0 +1,30 @@
+{
+  "name": "kinroute",
+  "version": "0.1.0",
+  "private": true,
+  "description": "KINROUTE — Enterprise & Peer-to-Peer Carpooling Platform (Modular Monolith)",
+  "workspaces": [
+    "packages/shared",
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@kinroute/shared && npm run build --workspace=@kinroute/api && npm run build --workspace=@kinroute/web",
+    "build:shared": "npm run build --workspace=@kinroute/shared",
+    "build:api": "npm run build --workspace=@kinroute/api",
+    "build:web": "npm run build --workspace=@kinroute/web",
+    "dev:api": "npm run start:dev --workspace=@kinroute/api",
+    "dev:web": "npm run dev --workspace=@kinroute/web",
+    "test": "npm run test --workspace=@kinroute/shared && npm run test --workspace=@kinroute/api",
+    "test:shared": "npm run test --workspace=@kinroute/shared",
+    "test:api": "npm run test --workspace=@kinroute/api",
+    "typecheck": "npm run typecheck --workspace=@kinroute/shared && npm run typecheck --workspace=@kinroute/api && npm run typecheck --workspace=@kinroute/web",
+    "prisma:generate": "npm run prisma:generate --workspace=@kinroute/api",
+    "prisma:validate": "npm run prisma:validate --workspace=@kinroute/api",
+    "prisma:migrate": "npm run prisma:migrate --workspace=@kinroute/api",
+    "sim": "python ml/simulation/simulator.py"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

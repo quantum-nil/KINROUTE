@@ -1,0 +1,548 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// Enums
+// =============================================================================
+
+enum UserRole {
+  PASSENGER
+  DRIVER
+  ADMIN
+  ORG_ADMIN
+}
+
+enum VehicleType {
+  HATCHBACK
+  SEDAN
+  SUV
+  VAN
+  TWO_WHEELER
+}
+
+enum RideStatus {
+  SCHEDULED
+  REQUESTED
+  SEARCHING
+  DRIVER_ASSIGNED
+  DRIVER_ARRIVING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  FAILED_ASSIGNMENT
+}
+
+enum SeatHoldStatus {
+  ACTIVE
+  CONVERTED
+  EXPIRED
+  CANCELLED
+}
+
+enum BookingStatus {
+  PENDING_PAYMENT
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum LedgerEntryType {
+  DEBIT
+  CREDIT
+}
+
+enum AiAlertStatus {
+  OPEN
+  APPROVED
+  REJECTED
+  DISMISSED
+  RESOLVED
+}
+
+enum AiAlertSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+// =============================================================================
+// Identity, RBAC & Enterprise Organizations
+// =============================================================================
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  fullName     String
+  phone        String?
+  role         UserRole @default(PASSENGER)
+  isVerified   Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  refreshTokens   RefreshToken[]
+  passwordResets  PasswordResetToken[]
+  driverProfile   DriverProfile?
+  orgMemberships  OrganizationMember[]
+  bookings        Booking[]
+  seatHolds       SeatHold[]
+  walletAccount   WalletAccount?
+  ratingsGiven    Rating[]             @relation("RatingsGiven")
+  ratingsReceived Rating[]             @relation("RatingsReceived")
+  notifications   Notification[]
+  auditLogs       AuditLog[]
+  reviewedAlerts  AiOpsAlert[]         @relation("AlertReviewer")
+
+  @@index([role])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  domain    String?  @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members OrganizationMember[]
+  rides   Ride[]
+
+  @@map("organizations")
+}
+
+model OrganizationMember {
+  id             String   @id @default(cuid())
+  organizationId String
+  userId         String
+  orgRole        String   @default("MEMBER") // MEMBER | ORG_ADMIN
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+  @@map("organization_members")
+}
+
+// =============================================================================
+// Fleet, Drivers & Live Location
+// =============================================================================
+
+model DriverProfile {
+  id               String   @id @default(cuid())
+  userId           String   @unique
+  licenseNumber    String?
+  isApproved       Boolean  @default(false)
+  isOnline         Boolean  @default(false)
+  reliabilityScore Float    @default(1.0)
+  currentLat       Float?
+  currentLng       Float?
+  lastSequence     Int      @default(0)
+  lastLocationAt   DateTime?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vehicles    Vehicle[]
+  locations   DriverLocation[]
+  rides       Ride[]
+  assignments RideAssignment[]
+
+  @@index([isOnline, isApproved])
+  @@index([currentLat, currentLng])
+  @@map("driver_profiles")
+}
+
+model Vehicle {
+  id                   String      @id @default(cuid())
+  driverProfileId      String
+  make                 String
+  model                String
+  year                 Int
+  plateNumber          String      @unique
+  color                String
+  vehicleType          VehicleType @default(SEDAN)
+  seatCapacity         Int
+  fuelEfficiencyKmPerL Float       @default(15.0)
+  isActive             Boolean     @default(true)
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  driver DriverProfile @relation(fields: [driverProfileId], references: [id], onDelete: Cascade)
+  rides  Ride[]
+
+  @@index([driverProfileId])
+  @@map("vehicles")
+}
+
+model DriverLocation {
+  id              String   @id @default(cuid())
+  driverProfileId String
+  lat             Float
+  lng             Float
+  speedKmh        Float?
+  headingDeg      Float?
+  sequence        Int
+  recordedAt      DateTime
+  createdAt       DateTime @default(now())
+
+  driver DriverProfile @relation(fields: [driverProfileId], references: [id], onDelete: Cascade)
+
+  @@index([driverProfileId, recordedAt(sort: Desc)])
+  @@index([lat, lng])
+  @@map("driver_locations")
+}
+
+// =============================================================================
+// Rides, Ordered Stops & IRCTC-Style Segment Seat Inventory
+// =============================================================================
+
+model Ride {
+  id                   String     @id @default(cuid())
+  driverProfileId      String
+  vehicleId            String
+  organizationId       String?
+  originName           String
+  destinationName      String
+  departureTime        DateTime
+  totalCapacity        Int
+  baseFarePerKm        Float      @default(10.0)
+  bookingCutoffMinutes Int        @default(10)
+  isEnterpriseOnly     Boolean    @default(false)
+  status               RideStatus @default(SCHEDULED)
+  version              Int        @default(1) // Optimistic lock / row-lock anchor
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  driver      DriverProfile        @relation(fields: [driverProfileId], references: [id])
+  vehicle     Vehicle              @relation(fields: [vehicleId], references: [id])
+  org         Organization?        @relation(fields: [organizationId], references: [id])
+  stops       RideStop[]
+  assignments RideAssignment[]
+  seatHolds   SeatHold[]
+  bookings    Booking[]
+  segments    SegmentReservation[]
+
+  @@index([departureTime, status])
+  @@index([organizationId])
+  @@index([driverProfileId])
+  @@map("rides")
+}
+
+model RideStop {
+  id                 String   @id @default(cuid())
+  rideId             String
+  sequence           Int
+  name               String
+  lat                Float
+  lng                Float
+  estimatedArrival   DateTime
+  estimatedDeparture DateTime
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  pickupHolds    SeatHold[] @relation("HoldPickup")
+  dropoffHolds   SeatHold[] @relation("HoldDropoff")
+  pickupBookings Booking[]  @relation("BookingPickup")
+  dropoffBookings Booking[] @relation("BookingDropoff")
+
+  @@unique([rideId, sequence])
+  @@index([rideId])
+  @@index([lat, lng])
+  @@map("ride_stops")
+}
+
+model RideAssignment {
+  id              String    @id @default(cuid())
+  rideId          String
+  driverProfileId String
+  status          String    @default("OFFERED") // OFFERED | ACCEPTED | REJECTED | EXPIRED
+  matchScore      Float?
+  etaMinutes      Float?
+  expiresAt       DateTime?
+  respondedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  ride   Ride          @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  driver DriverProfile @relation(fields: [driverProfileId], references: [id])
+
+  @@index([rideId, status])
+  @@index([driverProfileId, status])
+  @@map("ride_assignments")
+}
+
+model SeatHold {
+  id              String         @id @default(cuid())
+  rideId          String
+  passengerId     String
+  pickupStopId    String
+  dropoffStopId   String
+  pickupSequence  Int
+  dropoffSequence Int
+  seats           Int
+  fareSnapshot    Float
+  currency        String         @default("INR")
+  status          SeatHoldStatus @default(ACTIVE)
+  expiresAt       DateTime
+  idempotencyKey  String?        @unique
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  ride        Ride     @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  passenger   User     @relation(fields: [passengerId], references: [id])
+  pickupStop  RideStop @relation("HoldPickup", fields: [pickupStopId], references: [id])
+  dropoffStop RideStop @relation("HoldDropoff", fields: [dropoffStopId], references: [id])
+  booking     Booking?
+
+  @@index([rideId, status, expiresAt])
+  @@index([passengerId])
+  @@map("seat_holds")
+}
+
+model Booking {
+  id                 String        @id @default(cuid())
+  bookingReference   String        @unique // Non-guessable public PNR/reference
+  rideId             String
+  passengerId        String
+  holdId             String?       @unique
+  pickupStopId       String
+  dropoffStopId      String
+  pickupSequence     Int
+  dropoffSequence    Int
+  seats              Int
+  fareAmount         Float
+  surgeMultiplier    Float         @default(1.0)
+  currency           String        @default("INR")
+  status             BookingStatus @default(PENDING_PAYMENT)
+  cancellationReason String?
+  cancelledAt        DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  ride        Ride                 @relation(fields: [rideId], references: [id])
+  passenger   User                 @relation(fields: [passengerId], references: [id])
+  hold        SeatHold?            @relation(fields: [holdId], references: [id])
+  pickupStop  RideStop             @relation("BookingPickup", fields: [pickupStopId], references: [id])
+  dropoffStop RideStop             @relation("BookingDropoff", fields: [dropoffStopId], references: [id])
+  segments    SegmentReservation[]
+  payments    Payment[]
+  ratings     Rating[]
+
+  @@index([rideId, status])
+  @@index([passengerId, createdAt(sort: Desc)])
+  @@map("bookings")
+}
+
+model SegmentReservation {
+  id           String   @id @default(cuid())
+  rideId       String
+  bookingId    String
+  segmentIndex Int // Consumes segment [segmentIndex -> segmentIndex + 1]
+  seats        Int
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  ride    Ride    @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, segmentIndex])
+  @@index([rideId, segmentIndex, isActive])
+  @@map("segment_reservations")
+}
+
+// =============================================================================
+// Payments, Wallets & Double-Entry Immutable Ledger
+// =============================================================================
+
+model Payment {
+  id                String        @id @default(cuid())
+  bookingId         String
+  provider          String        @default("sandbox") // sandbox | wallet | razorpay | stripe
+  providerOrderId   String?
+  providerPaymentId String?
+  amount            Float
+  currency          String        @default("INR")
+  status            PaymentStatus @default(CREATED)
+  idempotencyKey    String        @unique
+  refundedAmount    Float         @default(0)
+  failureReason     String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  booking       Booking       @relation(fields: [bookingId], references: [id])
+  ledgerEntries LedgerEntry[]
+
+  @@index([bookingId])
+  @@index([providerOrderId])
+  @@map("payments")
+}
+
+model WalletAccount {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  currency  String   @default("INR")
+  balance   Float    @default(0) // Reconciled from immutable LedgerEntry rows
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerEntries LedgerEntry[]
+
+  @@map("wallet_accounts")
+}
+
+model LedgerEntry {
+  id            String          @id @default(cuid())
+  transactionId String // Groups balanced DEBIT/CREDIT entries (sum DR == sum CR)
+  accountCode   String // e.g., PASSENGER_CLEARING | DRIVER_PAYABLE | PLATFORM_REVENUE | WALLET
+  walletId      String?
+  paymentId     String?
+  entryType     LedgerEntryType
+  amount        Float
+  currency      String          @default("INR")
+  description   String
+  createdAt     DateTime        @default(now())
+
+  wallet  WalletAccount? @relation(fields: [walletId], references: [id])
+  payment Payment?       @relation(fields: [paymentId], references: [id])
+
+  @@index([transactionId])
+  @@index([accountCode])
+  @@index([paymentId])
+  @@map("ledger_entries")
+}
+
+// =============================================================================
+// Reliability, Trust, Notifications, Ratings & Accountable AI Operations
+// =============================================================================
+
+model OutboxEvent {
+  id          String    @id @default(cuid())
+  eventType   String
+  aggregateId String
+  payload     Json
+  publishedAt DateTime?
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  message   String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+model Rating {
+  id         String   @id @default(cuid())
+  bookingId  String
+  fromUserId String
+  toUserId   String
+  score      Int // 1..5
+  comment    String?
+  createdAt  DateTime @default(now())
+
+  booking  Booking @relation(fields: [bookingId], references: [id])
+  fromUser User    @relation("RatingsGiven", fields: [fromUserId], references: [id])
+  toUser   User    @relation("RatingsReceived", fields: [toUserId], references: [id])
+
+  @@unique([bookingId, fromUserId])
+  @@map("ratings")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model AiOpsAlert {
+  id             String          @id @default(cuid())
+  category       String // DEMAND_SURGE | STALE_GPS | HOLD_SPIKE | RECONCILIATION | SAFETY
+  severity       AiAlertSeverity @default(MEDIUM)
+  status         AiAlertStatus   @default(OPEN)
+  summary        String
+  evidence       Json
+  recommendation String
+  reviewedById   String?
+  reviewNote     String?
+  reviewedAt     DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  reviewer User? @relation("AlertReviewer", fields: [reviewedById], references: [id])
+
+  @@index([status, severity])
+  @@index([createdAt(sort: Desc)])
+  @@map("ai_ops_alerts")
+}

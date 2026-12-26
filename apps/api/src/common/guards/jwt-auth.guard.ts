@@ -1,9 +1,10 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
 import jwt from 'jsonwebtoken';
 import { AuthUser } from '../decorators/current-user.decorator';
+import { getJwtAccessSecret } from '../config/env';
 
 export function verifyAccessToken(token: string): AuthUser {
-  const secret = process.env.JWT_ACCESS_SECRET || 'change-me-dev-access-secret-min-32-chars!!';
+  const secret = getJwtAccessSecret();
   return jwt.verify(token, secret) as AuthUser;
 }
 

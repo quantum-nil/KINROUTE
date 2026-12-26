@@ -1,0 +1,3 @@
+# Dependencies for KINROUTE discrete-event marketplace simulator
+# Install with: pip install -r ml/simulation/requirements.txt
+scipy>=1.11.0,<2.0.0

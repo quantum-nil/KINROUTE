@@ -254,7 +254,7 @@ model Ride {
   destinationName      String
   departureTime        DateTime
   totalCapacity        Int
-  baseFarePerKm        Float      @default(10.0)
+  baseFarePerKm        Decimal    @default(10.00) @db.Decimal(12, 2)
   bookingCutoffMinutes Int        @default(10)
   isEnterpriseOnly     Boolean    @default(false)
   status               RideStatus @default(SCHEDULED)
@@ -328,7 +328,7 @@ model SeatHold {
   pickupSequence  Int
   dropoffSequence Int
   seats           Int
-  fareSnapshot    Float
+  fareSnapshot    Decimal        @db.Decimal(12, 2)
   currency        String         @default("INR")
   status          SeatHoldStatus @default(ACTIVE)
   expiresAt       DateTime
@@ -358,7 +358,7 @@ model Booking {
   pickupSequence     Int
   dropoffSequence    Int
   seats              Int
-  fareAmount         Float
+  fareAmount         Decimal       @db.Decimal(12, 2)
   surgeMultiplier    Float         @default(1.0)
   currency           String        @default("INR")
   status             BookingStatus @default(PENDING_PAYMENT)
@@ -408,11 +408,11 @@ model Payment {
   provider          String        @default("sandbox") // sandbox | wallet | razorpay | stripe
   providerOrderId   String?
   providerPaymentId String?
-  amount            Float
+  amount            Decimal       @db.Decimal(12, 2)
   currency          String        @default("INR")
   status            PaymentStatus @default(CREATED)
   idempotencyKey    String        @unique
-  refundedAmount    Float         @default(0)
+  refundedAmount    Decimal       @default(0) @db.Decimal(12, 2)
   failureReason     String?
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
@@ -429,7 +429,7 @@ model WalletAccount {
   id        String   @id @default(cuid())
   userId    String   @unique
   currency  String   @default("INR")
-  balance   Float    @default(0) // Reconciled from immutable LedgerEntry rows
+  balance   Decimal  @default(0) @db.Decimal(12, 2) // Reconciled from immutable LedgerEntry rows
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -446,7 +446,7 @@ model LedgerEntry {
   walletId      String?
   paymentId     String?
   entryType     LedgerEntryType
-  amount        Float
+  amount        Decimal         @db.Decimal(12, 2)
   currency      String          @default("INR")
   description   String
   createdAt     DateTime        @default(now())

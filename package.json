@@ -22,6 +22,8 @@
     "prisma:generate": "npm run prisma:generate --workspace=@kinroute/api",
     "prisma:validate": "npm run prisma:validate --workspace=@kinroute/api",
     "prisma:migrate": "npm run prisma:migrate --workspace=@kinroute/api",
+    "prisma:seed": "npm run prisma:seed --workspace=@kinroute/api",
+    "test:concurrency": "npm run test:concurrency --workspace=@kinroute/api",
     "sim": "python ml/simulation/simulator.py"
   },
   "engines": {

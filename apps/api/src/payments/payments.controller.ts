@@ -1,4 +1,12 @@
-import { Controller, Get, Post, Body, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { LedgerEntryType, UserRole } from '@prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -6,6 +14,8 @@ import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
 import { AuthUser, CurrentUser } from '../common/decorators/current-user.decorator';
 import { generateOpaqueToken } from '../common/utils/crypto';
+import { isProduction } from '../common/config/env';
+import { toDecimal } from '../common/utils/money';
 
 @Controller('payments')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -31,10 +41,14 @@ export class PaymentsController {
    */
   @Post('wallet/topup')
   async sandboxTopup(@CurrentUser() user: AuthUser, @Body() body: { amount: number }) {
-    const amount = Number(body?.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 50000) {
-      return { error: 'Top-up amount must be between 1 and 50,000.' };
+    if (isProduction()) {
+      throw new ForbiddenException('Sandbox wallet top-up is disabled in production.');
     }
+    const rawAmount = Number(body?.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 50000) {
+      throw new BadRequestException('Top-up amount must be between 1 and 50,000.');
+    }
+    const amount = toDecimal(rawAmount);
     return this.prisma.$transaction(async (tx) => {
       const wallet = await tx.walletAccount.upsert({
         where: { userId: user.sub },
@@ -80,8 +94,8 @@ export class PaymentsController {
       _count: { id: true },
     });
 
-    const debits = Number((entries.find((e) => e.entryType === LedgerEntryType.DEBIT)?._sum.amount ?? 0).toFixed(2));
-    const credits = Number((entries.find((e) => e.entryType === LedgerEntryType.CREDIT)?._sum.amount ?? 0).toFixed(2));
+    const debits = Number(Number(entries.find((e) => e.entryType === LedgerEntryType.DEBIT)?._sum.amount ?? 0).toFixed(2));
+    const credits = Number(Number(entries.find((e) => e.entryType === LedgerEntryType.CREDIT)?._sum.amount ?? 0).toFixed(2));
     const imbalance = Number(Math.abs(debits - credits).toFixed(2));
 
     return {

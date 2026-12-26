@@ -18,7 +18,7 @@
 - [API Endpoint Reference](#api-endpoint-reference)
 - [Frontend Application & Role Dashboards](#frontend-application--role-dashboards)
 - [Quick Start (Reproducible Local Setup)](#quick-start-reproducible-local-setup)
-- [External Dependencies & Environment Config](#external-dependencies--environment-config)
+- [External Dependencies & Roadmap](#external-dependencies--roadmap)
 - [Testing & CI/CD](#testing--cicd)
 
 ---
@@ -235,18 +235,27 @@ cp .env.example .env
 docker compose up -d
 ```
 
-### 3. Install Dependencies, Generate Prisma & Apply Schema
+### 3. Install Dependencies, Generate Prisma & Apply Migrations
 ```bash
 npm install
 npm run build:shared
 npm run prisma:generate
-npx prisma db push --schema=apps/api/prisma/schema.prisma
+npm run prisma:migrate
 
 # Optional: enable PostGIS R-tree (GiST) spatial indexes & sync trigger
 psql "$DATABASE_URL" -f apps/api/prisma/sql/postgis_indexes.sql
 ```
 
-### 4. Start API & Web App
+### 4. Seed Sample Data (Required Env Passwords)
+```bash
+export SEED_ADMIN_PASSWORD="your-strong-admin-password"
+export SEED_DRIVER_PASSWORD="your-strong-driver-password"
+export SEED_PASSENGER_PASSWORD="your-strong-passenger-password"
+npm run prisma:seed
+```
+Seeds one `ADMIN`, one approved `DRIVER` (with vehicle), one `PASSENGER`, and two sample multi-stop rides idempotently.
+
+### 5. Start API & Web App
 ```bash
 # Terminal 1 — API (http://localhost:4000/api/v1)
 npm run dev:api
@@ -255,18 +264,22 @@ npm run dev:api
 npm run dev:web
 ```
 
+Note: `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are strictly required at API startup (there are no fallback secrets). Sandbox wallet top-up and sandbox checkout are automatically blocked when `NODE_ENV=production`.
+
 ---
 
-## External Dependencies & Environment Config
+## External Dependencies & Roadmap
 
-The platform runs end-to-end locally with built-in fallbacks (`haversine_fallback`, `sandbox` payments, `wallet`, `console` email, `rule_based` AI Ops). Configure these `.env` keys to enable live external integrations:
+The platform runs locally with built-in fallbacks (`haversine_fallback`, `sandbox` payments in non-production, `wallet`, `console` email, `rule_based` AI Ops). External integrations and deferred architecture items are clearly tracked below:
 
-| Capability | Environment Variables | Current Status |
+| Capability | Environment Variables | Status |
 |---|---|---|
-| Live Road Routing & ETA | `MAPS_PROVIDER=google_maps`, `GOOGLE_MAPS_API_KEY` (or `OSRM_BASE_URL`) | Adapter ready; key needed |
-| Live Payment Gateway | `PAYMENT_PROVIDER=razorpay` / `stripe` + secret & webhook keys | Adapter ready; keys needed |
+| Live Road Routing & ETA (OSRM / Google Maps) | `MAPS_PROVIDER=google_maps`, `GOOGLE_MAPS_API_KEY`, `OSRM_BASE_URL` | **Roadmap** (currently uses Haversine × detour heuristic) |
+| PostGIS Spatial Search (`ST_DWithin` / GiST queries) | `DATABASE_URL` (PostGIS 3.4) | **Roadmap** (SQL index script provided; `MatchingService` currently uses Prisma bounding-box + Haversine) |
+| Transactional Outbox Workers (BullMQ relay) | `REDIS_URL` | **Roadmap** (events are written to `outbox_events`; background publisher worker not yet built) |
+| Advanced AI Ops (LLM explanations & anomaly ML) | `AI_PROVIDER=gemini`, `GEMINI_API_KEY` | **Roadmap** (currently uses rule-based DB metric scanner + HITL admin approval) |
+| Live Payment Gateway (Razorpay / Stripe) | `RAZORPAY_KEY_SECRET`, `STRIPE_SECRET_KEY`, webhook secrets | **Roadmap** (direct checkout refuses to mark external payments paid without server-side verification) |
 | Email / SMS / OTP | `SMTP_*` or `TWILIO_*` | Console fallback active |
-| LLM AI Ops Explanations | `AI_PROVIDER=gemini`, `GEMINI_API_KEY` | Rule-based scanner active |
 | Object Storage (KYC Docs) | `STORAGE_PROVIDER=s3`, `S3_*` | Config placeholder |
 
 ---
@@ -277,14 +290,21 @@ The platform runs end-to-end locally with built-in fallbacks (`haversine_fallbac
 # Build all packages
 npm run build
 
-# Run unit tests (shared algorithms + API crypto/validation)
+# Run unit tests (shared algorithms + API crypto/validation/hardening)
 npm test
 
-# Validate Prisma schema
-npm run prisma:validate
+# Run real PostgreSQL concurrency test (100 simultaneous requests for 1 seat,
+# double-refund prevention, wallet overspend prevention, ledger balance, hold expiry)
+# Requires DATABASE_URL pointing to a migrated PostgreSQL database
+npm run test:concurrency
 
-# Run discrete-event marketplace dispatch benchmark
+# Validate Prisma schema & apply migrations
+npm run prisma:validate
+npm run prisma:migrate
+
+# Install simulator dependencies (SciPy for exact Hungarian matching) & run benchmark
+pip install -r ml/simulation/requirements.txt
 npm run sim
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs against live `postgis/postgis:16-3.4` and `redis:7-alpine` service containers for Prisma generation/validation, TypeScript checks, unit tests, and full workspace builds.
+GitHub Actions (`.github/workflows/ci.yml`) runs against live `postgis/postgis:16-3.4` and `redis:7-alpine` service containers for Prisma generation/validation, migration deployment on an empty database, seeding from env variables, TypeScript checks, full workspace builds, unit tests, and the 100-way PostgreSQL concurrency integration suite.

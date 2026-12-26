@@ -14,13 +14,14 @@ import {
   verifyPassword,
 } from '../common/utils/crypto';
 import { AuthUser } from '../common/decorators/current-user.decorator';
+import { getJwtAccessSecret } from '../common/config/env';
 
 @Injectable()
 export class AuthService {
   constructor(private readonly prisma: PrismaService) {}
 
   private signAccessToken(user: { id: string; email: string; role: UserRole; fullName: string }): string {
-    const secret = process.env.JWT_ACCESS_SECRET || 'change-me-dev-access-secret-min-32-chars!!';
+    const secret = getJwtAccessSecret();
     const expiresIn = process.env.JWT_ACCESS_TTL || '15m';
     return jwt.sign(
       { sub: user.id, email: user.email, role: user.role, fullName: user.fullName },

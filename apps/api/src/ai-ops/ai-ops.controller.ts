@@ -59,8 +59,8 @@ export class AiOpsController {
       by: ['entryType'],
       _sum: { amount: true },
     });
-    const debits = ledger.find((e) => e.entryType === LedgerEntryType.DEBIT)?._sum.amount ?? 0;
-    const credits = ledger.find((e) => e.entryType === LedgerEntryType.CREDIT)?._sum.amount ?? 0;
+    const debits = Number(ledger.find((e) => e.entryType === LedgerEntryType.DEBIT)?._sum.amount ?? 0);
+    const credits = Number(ledger.find((e) => e.entryType === LedgerEntryType.CREDIT)?._sum.amount ?? 0);
     const diff = Math.abs(debits - credits);
     if (diff >= 0.01) {
       createdAlerts.push(

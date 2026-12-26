@@ -3,7 +3,11 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import {
   BookingStatus,
@@ -18,14 +22,45 @@ import {
   haversineDistanceKm,
 } from '@kinroute/shared';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { AuthUser } from '../common/decorators/current-user.decorator';
 import { generateBookingReference, generateOpaqueToken } from '../common/utils/crypto';
+import { isProduction } from '../common/config/env';
+import { splitCommission, toDecimal } from '../common/utils/money';
 
 const PLATFORM_COMMISSION_RATE = 0.2; // 20% platform revenue, 80% driver payable
+const DEFAULT_HOLD_CLEANUP_INTERVAL_MS = 60_000;
 
 @Injectable()
-export class BookingsService {
-  constructor(private readonly prisma: PrismaService) {}
+export class BookingsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(BookingsService.name);
+  private holdCleanupTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly realtime?: RealtimeGateway,
+  ) {}
+
+  onModuleInit() {
+    const intervalMs = Math.max(
+      1_000,
+      Number(process.env.HOLD_CLEANUP_INTERVAL_MS || DEFAULT_HOLD_CLEANUP_INTERVAL_MS),
+    );
+    this.holdCleanupTimer = setInterval(() => {
+      void this.expireStaleHolds().catch((err) => {
+        this.logger.warn(`Expired-hold cleanup failed: ${(err as Error).message}`);
+      });
+    }, intervalMs);
+    this.holdCleanupTimer.unref?.();
+    this.logger.log(`Scheduled expired-hold cleanup every ${intervalMs}ms.`);
+  }
+
+  onModuleDestroy() {
+    if (this.holdCleanupTimer) {
+      clearInterval(this.holdCleanupTimer);
+      this.holdCleanupTimer = null;
+    }
+  }
 
   /**
    * Concurrency-safe IRCTC-style seat hold creation.
@@ -57,7 +92,7 @@ export class BookingsService {
 
     const holdTtlSeconds = Number(process.env.SEAT_HOLD_TTL_SECONDS || 300);
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       // 1. Acquire strict row-level lock on parent Ride inventory row
       const lockedRide = await this.prisma.lockRideForUpdate(tx, input.rideId);
       if (!lockedRide) {
@@ -117,7 +152,7 @@ export class BookingsService {
         distanceKm: estDistKm,
         durationMinutes: estMinutes,
         seats: input.seats,
-        policy: { ratePerKm: ride.baseFarePerKm },
+        policy: { ratePerKm: Number(ride.baseFarePerKm) },
       });
 
       const expiresAt = new Date(now.getTime() + holdTtlSeconds * 1000);
@@ -130,7 +165,7 @@ export class BookingsService {
           pickupSequence: pickupStop.sequence,
           dropoffSequence: dropoffStop.sequence,
           seats: input.seats,
-          fareSnapshot: fare.totalFare,
+          fareSnapshot: toDecimal(fare.totalFare),
           currency: fare.currency,
           status: SeatHoldStatus.ACTIVE,
           expiresAt,
@@ -149,6 +184,13 @@ export class BookingsService {
 
       return { ...hold, fareBreakdown: fare };
     });
+
+    this.realtime?.emitAvailabilityUpdate(result.rideId, {
+      event: 'hold_created',
+      seatsDelta: -result.seats,
+    });
+
+    return result;
   }
 
   async getHold(user: AuthUser, holdId: string) {
@@ -173,6 +215,34 @@ export class BookingsService {
     holdId: string,
     input: { idempotencyKey?: string; paymentMethod: 'sandbox' | 'wallet' | 'razorpay' | 'stripe' },
   ) {
+    // 1. Block sandbox checkout in production
+    if (input.paymentMethod === 'sandbox' && isProduction()) {
+      throw new ForbiddenException('Sandbox checkout is disabled in production.');
+    }
+
+    // 2. Never mark external provider payments paid without server-side verification
+    if (input.paymentMethod === 'razorpay') {
+      if (!process.env.RAZORPAY_KEY_SECRET) {
+        throw new BadRequestException(
+          "External payment provider 'razorpay' is not configured. Provide RAZORPAY_KEY_SECRET in .env.",
+        );
+      }
+      throw new BadRequestException(
+        'Razorpay payments cannot be marked paid during direct checkout without server-side order and signature/webhook verification.',
+      );
+    }
+
+    if (input.paymentMethod === 'stripe') {
+      if (!process.env.STRIPE_SECRET_KEY) {
+        throw new BadRequestException(
+          "External payment provider 'stripe' is not configured. Provide STRIPE_SECRET_KEY in .env.",
+        );
+      }
+      throw new BadRequestException(
+        'Stripe payments cannot be marked paid during direct checkout without server-side PaymentIntent/webhook verification.',
+      );
+    }
+
     const paymentKey = input.idempotencyKey || `checkout-${holdId}`;
 
     // Fast path for retried checkout
@@ -196,15 +266,7 @@ export class BookingsService {
       return { payment: existingPayment, booking: existingPayment.booking, idempotentReplay: true };
     }
 
-    // In production with external providers (Razorpay/Stripe), order creation/verification
-    // runs OUTSIDE the DB lock. Here we enforce sandbox/wallet verification directly.
-    if ((input.paymentMethod === 'razorpay' || input.paymentMethod === 'stripe') && !process.env.RAZORPAY_KEY_SECRET && !process.env.STRIPE_SECRET_KEY) {
-      throw new BadRequestException(
-        `External payment provider '${input.paymentMethod}' is not configured. Provide API keys in .env or use 'sandbox'/'wallet'.`,
-      );
-    }
-
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const hold = await tx.seatHold.findUnique({ where: { id: holdId } });
       if (!hold) throw new NotFoundException('Seat hold not found.');
       if (hold.passengerId !== user.sub && user.role !== UserRole.ADMIN) {
@@ -225,18 +287,31 @@ export class BookingsService {
         throw new ConflictException('Seat hold has expired. Please search and hold seats again.');
       }
 
-      // Wallet balance check if paying by wallet
+      const { total: fareTotal, platformFee, driverPayable } = splitCommission(
+        freshHold.fareSnapshot,
+        PLATFORM_COMMISSION_RATE,
+      );
+
+      // Atomic conditional wallet debit prevents simultaneous checkouts on
+      // different rides from overspending the same wallet.
       let walletId: string | undefined;
       if (input.paymentMethod === 'wallet') {
-        const wallet = await tx.walletAccount.findUnique({ where: { userId: user.sub } });
-        if (!wallet || wallet.balance < freshHold.fareSnapshot) {
+        const debitResult = await tx.walletAccount.updateMany({
+          where: {
+            userId: freshHold.passengerId,
+            balance: { gte: fareTotal },
+          },
+          data: {
+            balance: { decrement: fareTotal },
+          },
+        });
+        if (debitResult.count !== 1) {
           throw new BadRequestException('Insufficient wallet balance for this booking.');
         }
-        walletId = wallet.id;
-        await tx.walletAccount.update({
-          where: { id: wallet.id },
-          data: { balance: { decrement: freshHold.fareSnapshot } },
+        const wallet = await tx.walletAccount.findUnique({
+          where: { userId: freshHold.passengerId },
         });
+        walletId = wallet?.id;
       }
 
       const bookingRef = generateBookingReference();
@@ -251,7 +326,7 @@ export class BookingsService {
           pickupSequence: freshHold.pickupSequence,
           dropoffSequence: freshHold.dropoffSequence,
           seats: freshHold.seats,
-          fareAmount: freshHold.fareSnapshot,
+          fareAmount: fareTotal,
           currency: freshHold.currency,
           status: BookingStatus.CONFIRMED,
         },
@@ -281,7 +356,7 @@ export class BookingsService {
           bookingId: booking.id,
           provider: input.paymentMethod,
           providerPaymentId: `${input.paymentMethod}_${generateOpaqueToken(8)}`,
-          amount: freshHold.fareSnapshot,
+          amount: fareTotal,
           currency: freshHold.currency,
           status: PaymentStatus.SUCCEEDED,
           idempotencyKey: paymentKey,
@@ -290,9 +365,6 @@ export class BookingsService {
 
       // Double-entry immutable ledger entries (sum DEBITS === sum CREDITS)
       const txId = `ledger_${generateOpaqueToken(8)}`;
-      const platformFee = Number((freshHold.fareSnapshot * PLATFORM_COMMISSION_RATE).toFixed(2));
-      const driverPayable = Number((freshHold.fareSnapshot - platformFee).toFixed(2));
-
       await tx.ledgerEntry.createMany({
         data: [
           {
@@ -301,7 +373,7 @@ export class BookingsService {
             walletId,
             paymentId: payment.id,
             entryType: LedgerEntryType.DEBIT,
-            amount: freshHold.fareSnapshot,
+            amount: fareTotal,
             currency: freshHold.currency,
             description: `Booking payment ${bookingRef}`,
           },
@@ -345,38 +417,54 @@ export class BookingsService {
           action: 'BOOKING_CONFIRMED',
           entityType: 'Booking',
           entityId: booking.id,
-          metadata: { bookingReference: bookingRef, amount: freshHold.fareSnapshot, paymentMethod: input.paymentMethod },
+          metadata: { bookingReference: bookingRef, amount: fareTotal.toFixed(2), paymentMethod: input.paymentMethod },
         },
       });
 
       return { payment, booking, idempotentReplay: false };
     });
+
+    this.realtime?.emitAvailabilityUpdate(result.booking.rideId, {
+      event: 'booking_confirmed',
+      seatsDelta: 0,
+    });
+
+    return result;
   }
 
   /**
-   * Idempotent cancellation: releases reserved segment capacity once,
-   * records refund ledger reversal, and logs audit event.
+   * Idempotent cancellation: acquires the ride row lock FIRST, rechecks booking
+   * status under the lock, releases reserved segment capacity once, performs a
+   * conditional payment refund transition, and logs audit event.
    */
   async cancelBooking(user: AuthUser, bookingId: string, reason?: string) {
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
+      const initial = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: { id: true, rideId: true, passengerId: true },
+      });
+      if (!initial) throw new NotFoundException('Booking not found.');
+      if (user.role !== UserRole.ADMIN && initial.passengerId !== user.sub) {
+        throw new ForbiddenException('Only the passenger or an admin can cancel this booking.');
+      }
+
+      // Acquire row-level lock BEFORE checking mutable booking/payment status
+      await this.prisma.lockRideForUpdate(tx, initial.rideId);
+
+      // Recheck booking status & payments strictly AFTER the lock is held
       const booking = await tx.booking.findUnique({
         where: { id: bookingId },
         include: { payments: true, ride: true },
       });
       if (!booking) throw new NotFoundException('Booking not found.');
-      if (user.role !== UserRole.ADMIN && booking.passengerId !== user.sub) {
-        throw new ForbiddenException('Only the passenger or an admin can cancel this booking.');
-      }
 
-      // Idempotent duplicate cancellation check
+      // Idempotent duplicate cancellation check (now race-free)
       if (booking.status === BookingStatus.CANCELLED) {
         return { booking, alreadyCancelled: true };
       }
       if (booking.status === BookingStatus.COMPLETED) {
         throw new BadRequestException('Completed bookings cannot be cancelled.');
       }
-
-      await this.prisma.lockRideForUpdate(tx, booking.rideId);
 
       const updated = await tx.booking.update({
         where: { id: bookingId },
@@ -393,56 +481,64 @@ export class BookingsService {
         data: { isActive: false },
       });
 
-      // Refund payment & credit wallet with balanced ledger reversal
+      // Refund payment & credit wallet with balanced ledger reversal (guarded by conditional update)
       const succeededPayment = booking.payments.find((p) => p.status === PaymentStatus.SUCCEEDED);
       if (succeededPayment) {
-        await tx.payment.update({
-          where: { id: succeededPayment.id },
+        const refundTransition = await tx.payment.updateMany({
+          where: { id: succeededPayment.id, status: PaymentStatus.SUCCEEDED },
           data: { status: PaymentStatus.REFUNDED, refundedAmount: succeededPayment.amount },
         });
 
-        const wallet = await tx.walletAccount.upsert({
-          where: { userId: booking.passengerId },
-          create: { userId: booking.passengerId, balance: succeededPayment.amount, currency: succeededPayment.currency },
-          update: { balance: { increment: succeededPayment.amount } },
-        });
+        if (refundTransition.count === 1) {
+          const { total: refundTotal, platformFee, driverPayable: driverShare } = splitCommission(
+            succeededPayment.amount,
+            PLATFORM_COMMISSION_RATE,
+          );
 
-        const txId = `refund_${generateOpaqueToken(8)}`;
-        const platformFee = Number((succeededPayment.amount * PLATFORM_COMMISSION_RATE).toFixed(2));
-        const driverShare = Number((succeededPayment.amount - platformFee).toFixed(2));
+          const wallet = await tx.walletAccount.upsert({
+            where: { userId: booking.passengerId },
+            create: {
+              userId: booking.passengerId,
+              balance: refundTotal,
+              currency: succeededPayment.currency,
+            },
+            update: { balance: { increment: refundTotal } },
+          });
 
-        await tx.ledgerEntry.createMany({
-          data: [
-            {
-              transactionId: txId,
-              accountCode: 'DRIVER_PAYABLE',
-              paymentId: succeededPayment.id,
-              entryType: LedgerEntryType.DEBIT,
-              amount: driverShare,
-              currency: succeededPayment.currency,
-              description: `Refund reversal for ${booking.bookingReference}`,
-            },
-            {
-              transactionId: txId,
-              accountCode: 'PLATFORM_REVENUE',
-              paymentId: succeededPayment.id,
-              entryType: LedgerEntryType.DEBIT,
-              amount: platformFee,
-              currency: succeededPayment.currency,
-              description: `Fee reversal for ${booking.bookingReference}`,
-            },
-            {
-              transactionId: txId,
-              accountCode: 'WALLET',
-              walletId: wallet.id,
-              paymentId: succeededPayment.id,
-              entryType: LedgerEntryType.CREDIT,
-              amount: succeededPayment.amount,
-              currency: succeededPayment.currency,
-              description: `Refund credit for ${booking.bookingReference}`,
-            },
-          ],
-        });
+          const txId = `refund_${generateOpaqueToken(8)}`;
+          await tx.ledgerEntry.createMany({
+            data: [
+              {
+                transactionId: txId,
+                accountCode: 'DRIVER_PAYABLE',
+                paymentId: succeededPayment.id,
+                entryType: LedgerEntryType.DEBIT,
+                amount: driverShare,
+                currency: succeededPayment.currency,
+                description: `Refund reversal for ${booking.bookingReference}`,
+              },
+              {
+                transactionId: txId,
+                accountCode: 'PLATFORM_REVENUE',
+                paymentId: succeededPayment.id,
+                entryType: LedgerEntryType.DEBIT,
+                amount: platformFee,
+                currency: succeededPayment.currency,
+                description: `Fee reversal for ${booking.bookingReference}`,
+              },
+              {
+                transactionId: txId,
+                accountCode: 'WALLET',
+                walletId: wallet.id,
+                paymentId: succeededPayment.id,
+                entryType: LedgerEntryType.CREDIT,
+                amount: refundTotal,
+                currency: succeededPayment.currency,
+                description: `Refund credit for ${booking.bookingReference}`,
+              },
+            ],
+          });
+        }
       }
 
       await tx.outboxEvent.create({
@@ -465,6 +561,15 @@ export class BookingsService {
 
       return { booking: updated, alreadyCancelled: false };
     });
+
+    if (!result.alreadyCancelled) {
+      this.realtime?.emitAvailabilityUpdate(result.booking.rideId, {
+        event: 'booking_cancelled',
+        seatsDelta: result.booking.seats,
+      });
+    }
+
+    return result;
   }
 
   async getMyBookings(user: AuthUser) {
@@ -504,10 +609,34 @@ export class BookingsService {
   }
 
   async expireStaleHolds(): Promise<number> {
+    const now = new Date();
+    const expired = await this.prisma.seatHold.findMany({
+      where: { status: SeatHoldStatus.ACTIVE, expiresAt: { lte: now } },
+      select: { id: true, rideId: true },
+    });
+
+    if (expired.length === 0) {
+      return 0;
+    }
+
     const result = await this.prisma.seatHold.updateMany({
-      where: { status: SeatHoldStatus.ACTIVE, expiresAt: { lte: new Date() } },
+      where: {
+        id: { in: expired.map((h) => h.id) },
+        status: SeatHoldStatus.ACTIVE,
+      },
       data: { status: SeatHoldStatus.EXPIRED },
     });
+
+    if (result.count > 0) {
+      this.logger.log(`Expired ${result.count} stale seat hold(s).`);
+      const uniqueRideIds = new Set(expired.map((h) => h.rideId));
+      for (const rideId of uniqueRideIds) {
+        this.realtime?.emitAvailabilityUpdate(rideId, {
+          event: 'holds_expired',
+        });
+      }
+    }
+
     return result.count;
   }
 }

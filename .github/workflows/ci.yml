@@ -75,6 +75,16 @@ jobs:
       - name: Generate and validate Prisma schema
         run: npm run prisma:generate && npm run prisma:validate
 
+      - name: Apply Prisma migrations to empty PostgreSQL database
+        run: npm run prisma:migrate
+
+      - name: Seed database from environment variables
+        env:
+          SEED_ADMIN_PASSWORD: ci-admin-password-123!
+          SEED_DRIVER_PASSWORD: ci-driver-password-123!
+          SEED_PASSENGER_PASSWORD: ci-passenger-password-123!
+        run: npm run prisma:seed
+
       - name: Typecheck all workspaces
         run: npm run typecheck
 
@@ -83,3 +93,6 @@ jobs:
 
       - name: Run unit tests
         run: npm test
+
+      - name: Run PostgreSQL concurrency integration tests (100 simultaneous requests)
+        run: npm run test:concurrency

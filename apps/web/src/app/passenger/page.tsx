@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { apiFetch, getAccessToken } from '@/lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { apiFetch, getAccessToken, WS_URL } from '@/lib/api';
 
 export default function PassengerPage() {
   const [origin, setOrigin] = useState('');
@@ -17,10 +18,12 @@ export default function PassengerPage() {
   const [wallet, setWallet] = useState<any | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const socketRef = useRef<Socket | null>(null);
 
   const isLoggedIn = typeof window !== 'undefined' && Boolean(getAccessToken());
 
-  async function loadAccountData() {
+  const loadAccountData = useCallback(async () => {
     if (!getAccessToken()) return;
     try {
       const [b, w] = await Promise.all([apiFetch('/bookings/me'), apiFetch('/payments/wallet')]);
@@ -29,25 +32,9 @@ export default function PassengerPage() {
     } catch {
       // Unauthenticated or API unreachable
     }
-  }
-
-  useEffect(() => {
-    loadAccountData();
-    handleSearch();
   }, []);
 
-  useEffect(() => {
-    if (!activeHold?.expiresAt) return;
-    const timer = setInterval(() => {
-      const left = Math.max(0, Math.floor((new Date(activeHold.expiresAt).getTime() - Date.now()) / 1000));
-      setHoldSecondsLeft(left);
-      if (left === 0) clearInterval(timer);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [activeHold]);
-
-  async function handleSearch(e?: React.FormEvent) {
-    e?.preventDefault();
+  const fetchRides = useCallback(async () => {
     setSearching(true);
     setErrorMsg(null);
     try {
@@ -63,6 +50,63 @@ export default function PassengerPage() {
     } finally {
       setSearching(false);
     }
+  }, [origin, destination, date, passengers]);
+
+  const fetchRidesRef = useRef(fetchRides);
+  fetchRidesRef.current = fetchRides;
+
+  useEffect(() => {
+    loadAccountData();
+    fetchRides();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Live advisory seat updates via Socket.IO; authoritative state is always refetched via REST.
+  useEffect(() => {
+    const token = getAccessToken();
+    if (!token) return;
+
+    const socket = io(`${WS_URL}/realtime`, {
+      auth: { token },
+      transports: ['websocket', 'polling'],
+    });
+    socketRef.current = socket;
+
+    socket.on('connect', () => setLiveConnected(true));
+    socket.on('disconnect', () => setLiveConnected(false));
+    socket.on('availability:updated', () => {
+      void fetchRidesRef.current();
+    });
+
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+      setLiveConnected(false);
+    };
+  }, []);
+
+  // Subscribe to rooms for all currently displayed rides
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!socket || !liveConnected) return;
+    for (const ride of results) {
+      socket.emit('ride:subscribe', { rideId: ride.rideId });
+    }
+  }, [results, liveConnected]);
+
+  useEffect(() => {
+    if (!activeHold?.expiresAt) return;
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.floor((new Date(activeHold.expiresAt).getTime() - Date.now()) / 1000));
+      setHoldSecondsLeft(left);
+      if (left === 0) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeHold]);
+
+  async function handleSearch(e?: React.FormEvent) {
+    e?.preventDefault();
+    await fetchRides();
   }
 
   async function handleHold(ride: any) {
@@ -143,12 +187,21 @@ export default function PassengerPage() {
           <h1 className="text-2xl font-bold text-slate-900">Passenger Journey Search</h1>
           <p className="text-sm text-slate-600">
             IRCTC-style segment-based seat search with atomic 5-minute seat holds.
+            {isLoggedIn && (
+              <span
+                className={`ml-2 inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
+                  liveConnected ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {liveConnected ? '● Live seat updates' : '○ Manual refresh'}
+              </span>
+            )}
           </p>
         </div>
         {isLoggedIn && wallet && (
           <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm shadow-sm">
             <span>
-              Wallet: <strong>{wallet.currency} {wallet.balance?.toFixed(2)}</strong>
+              Wallet: <strong>{wallet.currency} {Number(wallet.balance ?? 0).toFixed(2)}</strong>
             </span>
             <button
               onClick={handleTopup}

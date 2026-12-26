@@ -5,8 +5,10 @@ import { Logger } from '@nestjs/common';
 import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
+import { validateStartupEnv } from './common/config/env';
 
 async function bootstrap() {
+  validateStartupEnv();
   const logger = new Logger('KINROUTE-API');
   const app = await NestFactory.create(AppModule);
 

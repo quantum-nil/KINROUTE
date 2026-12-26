@@ -198,7 +198,7 @@ export class RidesService {
         distanceKm: estDistKm,
         durationMinutes: estMinutes,
         seats: query.passengers,
-        policy: { ratePerKm: ride.baseFarePerKm },
+        policy: { ratePerKm: Number(ride.baseFarePerKm) },
       });
       const sustainability = estimateSustainabilityImpact({
         distanceKm: estDistKm,

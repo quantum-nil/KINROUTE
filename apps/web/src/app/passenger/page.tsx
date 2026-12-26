@@ -19,9 +19,8 @@ export default function PassengerPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
   const socketRef = useRef<Socket | null>(null);
-
-  const isLoggedIn = typeof window !== 'undefined' && Boolean(getAccessToken());
 
   const loadAccountData = useCallback(async () => {
     if (!getAccessToken()) return;
@@ -56,6 +55,7 @@ export default function PassengerPage() {
   fetchRidesRef.current = fetchRides;
 
   useEffect(() => {
+    setIsLoggedIn(Boolean(getAccessToken()));
     loadAccountData();
     fetchRides();
     // eslint-disable-next-line react-hooks/exhaustive-deps
